@@ -306,25 +306,183 @@ export function formatAcpModelsList(models: readonly AcpModelInfo[]): string {
   return lines.join("\n");
 }
 
+const LOGIN_AUTH_URL_RE = /https:\/\/accounts\.google\.com\/o\/oauth2\/auth[^\s]+(?=\s)/;
+const LOGIN_ANY_COMPLETE_URL_RE = /https:\/\/[^\s]+(?=\s)/;
+const LOGIN_CODE_PROMPT_RE = /paste the authorization code|enter.*authorization code/i;
+
+/**
+ * Extract the Google OAuth URL printed by `agy acp --login`, once complete.
+ */
+export function extractAgyLoginUrl(text: string): string | undefined {
+  const oauthMatch = text.match(LOGIN_AUTH_URL_RE);
+  if (oauthMatch) return oauthMatch[0];
+  if (LOGIN_CODE_PROMPT_RE.test(text)) {
+    const anyMatch = text.match(LOGIN_ANY_COMPLETE_URL_RE);
+    if (anyMatch) return anyMatch[0];
+  }
+  return undefined;
+}
+
+/**
+ * Detect whether `agy acp --login` is prompting for a pasted authorization code.
+ */
+export function isAgyLoginCodePrompt(text: string): boolean {
+  return LOGIN_CODE_PROMPT_RE.test(text);
+}
+
 /**
  * Run `agy acp --login` for interactive authentication via the official CLI.
+ * When `onPrompt` is provided, stdin is piped so manual OAuth authorization
+ * codes can be forwarded when the CLI cannot open a browser callback.
  */
 export async function runAgyLogin(options?: {
   binary?: string;
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
+  onAuth?: (info: { url: string; instructions?: string }) => void;
+  onPrompt?: (prompt: {
+    message: string;
+    placeholder?: string;
+    allowEmpty?: boolean;
+  }) => Promise<string>;
 }): Promise<void> {
-  options?.onProgress?.("Launching official `agy acp --login` authentication…");
-  const res = await runAgySubcommand(["acp", "--login"], {
-    binary: options?.binary,
-    signal: options?.signal,
-    timeoutMs: 5 * 60_000,
-  });
-  if (res.code !== 0) {
-    const detail = redactSecrets((res.stderr || res.stdout).trim());
+  const binary = options?.binary ?? resolveAgyBinary();
+  if (!binary) {
     throw new Error(
-      detail ||
-        `agy acp --login exited with code ${res.code ?? "unknown"}. Run \`agy login\` in your terminal.`,
+      "Official `agy` CLI not found on PATH. Install Antigravity CLI (`agy`) and run `agy login`.",
     );
   }
+  if (options?.signal?.aborted) {
+    throw new Error("agy acp --login aborted");
+  }
+
+  options?.onProgress?.("Launching official `agy acp --login` authentication…");
+  const timeoutMs = 5 * 60_000;
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(binary, ["acp", "--login"], {
+      stdio: [options?.onPrompt ? "pipe" : "ignore", "pipe", "pipe"],
+      env: process.env,
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let combined = "";
+    let authNotified = false;
+    let prompted = false;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const killChild = (sig: NodeJS.Signals) => {
+      try {
+        child.kill(sig);
+      } catch {
+        // ignore
+      }
+    };
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const onAbort = () => {
+      killChild("SIGTERM");
+      finish(new Error("agy acp --login aborted"));
+    };
+
+    const timer = setTimeout(() => {
+      killChild("SIGKILL");
+      finish(new Error(`agy acp --login timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    if (options?.signal) {
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    child.stdin?.on("error", () => {
+      killChild("SIGTERM");
+      finish(new Error("Could not send the authorization response to agy. Please retry login."));
+    });
+
+    const inspectOutput = () => {
+      if (settled) return;
+      if (!authNotified) {
+        const url = extractAgyLoginUrl(combined);
+        if (url) {
+          authNotified = true;
+          options?.onAuth?.({
+            url,
+            instructions:
+              "Open the link in a browser, complete sign-in, then paste the authorization code or callback URL.",
+          });
+        }
+      }
+      if (!prompted && options?.onPrompt && isAgyLoginCodePrompt(combined)) {
+        prompted = true;
+        Promise.resolve()
+          .then(() =>
+            options.onPrompt!({
+              message: "Paste the authorization code (or full redirect URL) from Google:",
+              placeholder: "4/0A... or https://antigravity.google/oauth-callback?code=...",
+            }),
+          )
+          .then(
+            (value) => {
+              if (settled || child.exitCode !== null) return;
+              const trimmed = value.trim();
+              if (!trimmed) {
+                killChild("SIGTERM");
+                finish(new Error("login cancelled: no authorization code was entered"));
+                return;
+              }
+              child.stdin?.end(`${trimmed}\n`);
+            },
+            (err) => {
+              killChild("SIGTERM");
+              finish(err instanceof Error ? err : new Error(String(err)));
+            },
+          );
+      }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stdout += text;
+      combined += text;
+      inspectOutput();
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stderr += text;
+      combined += text;
+      inspectOutput();
+    });
+    child.on("error", (err) => {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      if (code === 0) {
+        finish();
+        return;
+      }
+      const detail = redactSecrets((stderr || stdout).trim());
+      finish(
+        new Error(
+          detail ||
+            `agy acp --login exited with code ${code ?? "unknown"}. Run \`agy login\` in your terminal.`,
+        ),
+      );
+    });
+  });
 }

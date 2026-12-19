@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import {
+  extractAgyLoginUrl,
+  isAgyLoginCodePrompt,
+  runAgyLogin,
+} from "../src/acp/catalog.js";
 import {
   ACP_AUTH_SENTINEL,
   AcpRpcConnection,
@@ -194,6 +202,84 @@ import {
     url: "https://mcp.example.com/sse",
     headers: [{ name: "X-Key", value: "secret" }],
   });
+}
+
+// Interactive `agy acp --login` URL extraction and stdin code forwarding
+{
+  const sampleOutput =
+    "Open this link in a browser to log in with Google:\n\n" +
+    "https://accounts.google.com/o/oauth2/auth?client_id=test&state=abc\n\n" +
+    "Then paste the authorization code, or the full URL of the page you land on, and press Enter: ";
+  assert.equal(
+    extractAgyLoginUrl("https://accounts.google.com/o/oauth2/auth?client_id=partial"),
+    undefined,
+  );
+  assert.equal(
+    extractAgyLoginUrl(sampleOutput),
+    "https://accounts.google.com/o/oauth2/auth?client_id=test&state=abc",
+  );
+  assert.equal(isAgyLoginCodePrompt(sampleOutput), true);
+  assert.equal(isAgyLoginCodePrompt("Opening browser..."), false);
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-agy-login-test-"));
+  const fakeAgy = join(dir, "fake-agy");
+  try {
+    writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env node
+const readline = require("node:readline");
+process.stdout.write("Open this link in a browser to log in with Google:\\n\\n");
+process.stdout.write("https://accounts.google.com/o/oauth2/auth?client_id=mock&state=xyz\\n\\n");
+process.stdout.write("Then paste the authorization code, or the full URL of the page you land on, and press Enter: ");
+const rl = readline.createInterface({ input: process.stdin });
+let gotLine = false;
+rl.on("line", (line) => {
+  gotLine = true;
+  rl.close();
+  if (["mock-auth-code", "https://antigravity.google/oauth-callback?code=mock&state=xyz"].includes(line)) {
+    process.exit(0);
+  }
+  process.stderr.write("unexpected authorization response");
+  process.exit(1);
+});
+rl.on("close", () => {
+  if (!gotLine) {
+    process.stderr.write("login cancelled: no authorization code was entered");
+    process.exit(1);
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const seenUrls: string[] = [];
+    const seenPrompts: string[] = [];
+    await runAgyLogin({
+      binary: fakeAgy,
+      onAuth: (info) => seenUrls.push(info.url),
+      onPrompt: async (prompt) => {
+        seenPrompts.push(prompt.message);
+        return "mock-auth-code";
+      },
+    });
+    assert.deepEqual(seenUrls, [
+      "https://accounts.google.com/o/oauth2/auth?client_id=mock&state=xyz",
+    ]);
+    assert.equal(seenPrompts.length, 1);
+
+    await runAgyLogin({
+      binary: fakeAgy,
+      onPrompt: async () => "https://antigravity.google/oauth-callback?code=mock&state=xyz",
+    });
+
+    await assert.rejects(
+      () => runAgyLogin({ binary: fakeAgy }),
+      /no authorization code was entered/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 console.log("acp protocol & catalog tests: passed");

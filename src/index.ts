@@ -100,6 +100,8 @@ async function loginViaAgy(callbacks: OAuthLoginCallbacks): Promise<OAuthCredent
   await runAgyLogin({
     signal: callbacks.signal,
     onProgress: (msg) => callbacks.onProgress?.(msg),
+    onAuth: (info) => callbacks.onAuth(info),
+    onPrompt: (prompt) => callbacks.onManualCodeInput?.() ?? callbacks.onPrompt(prompt),
   });
   return { ...ACP_MARKER_CREDENTIALS };
 }
@@ -353,7 +355,26 @@ export default function (pi: ExtensionAPI): void {
 
         if (sub === "login") {
           if (ctx.hasUI) ctx.ui.notify("Launching `agy acp --login`…", "info");
-          await runAgyLogin();
+          await runAgyLogin({
+            onProgress: (msg) => {
+              if (ctx.hasUI) ctx.ui.notify(msg, "info");
+            },
+            onAuth: (info) => {
+              emitCommandOutput(ctx, `Open this link in a browser to log in:\n${info.url}`, "info");
+            },
+            onPrompt: async (prompt) => {
+              if (!ctx.hasUI) {
+                throw new Error(
+                  "Interactive authorization code required. Run `agy login` in your terminal.",
+                );
+              }
+              const value = await ctx.ui.input(prompt.message, prompt.placeholder);
+              if (!value || !value.trim()) {
+                throw new Error("login cancelled: no authorization code was entered");
+              }
+              return value;
+            },
+          });
           emitCommandOutput(ctx, "Antigravity CLI (`agy`) login completed.", "info");
           return;
         }
